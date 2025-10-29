@@ -3,6 +3,7 @@ import torch.nn as nn
 import time
 import numpy as np
 import os
+import torchvision.utils as vutils
 
 from typing import Optional, Tuple, List
 from metric import Metrics
@@ -165,6 +166,8 @@ class SRTrainer:
         self.model.eval()
         psnrs: List[float] = []
         fsims: List[float] = []
+        sr_list, hr_list, lr_list = [], [], []
+
         for lr, hr in self.val_loader:
             lr, hr = lr.to(self.cfg.device, non_blocking=True), hr.to(self.cfg.device, non_blocking=True)
             with torch.amp.autocast('cuda', enabled=self.cfg.amp):
@@ -175,14 +178,31 @@ class SRTrainer:
             fs_val = Metrics.fsim(sr, hr)
             if fs_val is not None:
                 fsims.append(fs_val)
+            sr_list.append(sr.cpu())
+            hr_list.append(hr.cpu())
+            lr_list.append(lr.cpu())
+
         val_psnr = float(np.mean(psnrs)) if psnrs else 0.0
         val_fsim = float(np.mean(fsims)) if fsims else None
-        msg = f"Epoch {epoch} Val PSNR: {val_psnr:.3f} dB"
-        if val_fsim is not None:
-            msg += f" | FSIM: {val_fsim:.4f}"
-        else:
-            msg += " | FSIM: (install `piq` to enable)"
-        print(msg)
+        print(f"Val PSNR: {val_psnr:.3f} | FSIM: {val_fsim}")
+
+        improved_psnr = val_psnr > self.best_psnr
+        improved_fsim = (val_fsim is not None) and (val_fsim > self.best_fsim)
+
+        if improved_psnr:
+            save_path = os.path.join(self.cfg.save_dir, 'best_psnr_imgs')
+            ensure_dir(save_path)
+            for i, sr in enumerate(sr_list):
+                vutils.save_image(sr, os.path.join(save_path, f"epoch{epoch:03d}_img{i:03d}.png"))
+            print(f"[Saved SR] Best PSNR images -> {save_path}")
+
+        if improved_fsim:
+            save_path = os.path.join(self.cfg.save_dir, 'best_fsim_imgs')
+            ensure_dir(save_path)
+            for i, sr in enumerate(sr_list):
+                vutils.save_image(sr, os.path.join(save_path, f"epoch{epoch:03d}_img{i:03d}.png"))
+            print(f"[Saved SR] Best FSIM images -> {save_path}")
+
         return val_psnr, val_fsim
 
     def _save_checkpoint(self, epoch: int, best: bool = False, tag: str = 'last'):
