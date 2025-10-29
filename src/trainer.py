@@ -4,7 +4,11 @@ import time
 import numpy as np
 import os
 import torchvision.utils as vutils
+import logging
+import matplotlib.pyplot as plt
 
+from pathlib import Path
+from torch.utils.tensorboard import SummaryWriter
 from typing import Optional, Tuple, List
 from metric import Metrics
 from dataclasses import dataclass
@@ -102,10 +106,48 @@ class SRTrainer:
         self.best_fsim = -1.0
         self.start_time = time.time()
 
+        # curves history
+        self.loss_history = []
+        self.psnr_history = []
+        self.fsim_history = []
+
+        # ---------------------- Logging to file ----------------------
+        log_path = Path(cfg.save_dir) / "train.log"
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+
+        self.logger = logging.getLogger("SRTrainer")
+        self.logger.setLevel(logging.INFO)
+        formatter = logging.Formatter("%(asctime)s - %(message)s")
+
+        # 파일 핸들러
+        fh = logging.FileHandler(log_path, mode="a", encoding="utf-8")
+        fh.setFormatter(formatter)
+        self.logger.addHandler(fh)
+
+        # 콘솔 출력도 유지
+        ch = logging.StreamHandler()
+        ch.setFormatter(formatter)
+        self.logger.addHandler(ch)
+
+        self.logger.info(f"TrainConfig: {cfg}")
+        self.tb = SummaryWriter(log_dir=cfg.save_dir)
+        # -------------------------------------------------------------
+
     def train(self):
         for epoch in range(1, self.cfg.epochs + 1):
             train_loss = self._train_one_epoch(epoch)
             val_psnr, val_fsim = self._validate(epoch)
+
+            # record curves
+            self.loss_history.append(train_loss)
+            self.psnr_history.append(val_psnr)
+            self.fsim_history.append(val_fsim if val_fsim is not None else 0.0)
+
+            # [TB] 스칼라 기록
+            self.tb.add_scalar("Train/Loss", train_loss, epoch)
+            self.tb.add_scalar("Val/PSNR", val_psnr, epoch)
+            if val_fsim is not None:
+                self.tb.add_scalar("Val/FSIM", val_fsim, epoch)
 
             # Best 갱신 로직: PSNR/FSIM 모두 추적
             improved_psnr = val_psnr > self.best_psnr
@@ -130,6 +172,11 @@ class SRTrainer:
                 break
         # Save final
         self._save_checkpoint(epoch, best=False)
+        # Save training curves
+        self._save_training_curves(self.loss_history, self.psnr_history, self.fsim_history)
+
+        self.tb.close()
+        self.logger.info("Training completed. Curves saved.")
 
     def _train_one_epoch(self, epoch: int) -> float:
         self.model.train()
@@ -156,9 +203,9 @@ class SRTrainer:
 
             running += loss.item()
             if (i + 1) % 50 == 0:
-                print(f"Epoch {epoch} | Iter {i+1}/{len(self.train_loader)} | Loss {running/(i+1):.4f}")
+                self.logger.info(f"Epoch {epoch} | Iter {i+1}/{len(self.train_loader)} | Loss {running/(i+1):.4f}")
         avg = running / max(1, len(self.train_loader))
-        print(f"Epoch {epoch} Train Loss: {avg:.4f}")
+        self.logger.info(f"Epoch {epoch} Train Loss: {avg:.4f}")
         return avg
 
     @torch.no_grad()
@@ -185,9 +232,9 @@ class SRTrainer:
         val_psnr = float(np.mean(psnrs)) if psnrs else 0.0
         val_fsim = float(np.mean(fsims)) if fsims else None
         if val_fsim is not None:
-            print(f"Val PSNR: {val_psnr:.3f} | FSIM: {val_fsim:.4f}")
+            self.logger.info(f"Val PSNR: {val_psnr:.3f} | FSIM: {val_fsim:.4f}")
         else:
-            print(f"Val PSNR: {val_psnr:.3f} | FSIM: None")
+            self.logger.info(f"Val PSNR: {val_psnr:.3f} | FSIM: None")
 
         improved_psnr = val_psnr > self.best_psnr
         improved_fsim = (val_fsim is not None) and (val_fsim > self.best_fsim)
@@ -197,14 +244,14 @@ class SRTrainer:
             ensure_dir(save_path)
             for i, sr in enumerate(sr_list):
                 vutils.save_image(sr, os.path.join(save_path, f"img{i:03d}.png"))
-            print(f"[Saved SR] Best PSNR images -> {save_path}")
+            self.logger.info(f"[Saved SR] Best PSNR images -> {save_path}")
 
         if improved_fsim:
             save_path = os.path.join(self.cfg.save_dir, 'best_fsim_imgs')
             ensure_dir(save_path)
             for i, sr in enumerate(sr_list):
                 vutils.save_image(sr, os.path.join(save_path, f"img{i:03d}.png"))
-            print(f"[Saved SR] Best FSIM images -> {save_path}")
+            self.logger.info(f"[Saved SR] Best FSIM images -> {save_path}")
 
         return val_psnr, val_fsim
 
@@ -220,4 +267,28 @@ class SRTrainer:
             'best_fsim': self.best_fsim,
             'cfg': self.cfg.__dict__,
         }, path)
-        print(f"Saved checkpoint: {path}")
+        self.logger.info(f"Saved checkpoint: {path}")
+
+        # ---------------------- save training curve ----------------------
+    def _save_training_curves(self, losses, psnrs, fsims):
+        plt.figure()
+        plt.plot(losses, label="Train Loss")
+        plt.xlabel("Epoch")
+        plt.ylabel("Loss")
+        plt.title("Training Loss Curve")
+        plt.legend()
+        plt.grid(True)
+        plt.savefig(Path(self.cfg.save_dir) / "train_loss_curve.png")
+        plt.close()
+
+        plt.figure()
+        plt.plot(psnrs, label="Val PSNR (dB)")
+        if fsims:
+            plt.plot(fsims, label="Val FSIM")
+        plt.xlabel("Epoch")
+        plt.title("Validation Metrics")
+        plt.legend()
+        plt.grid(True)
+        plt.savefig(Path(self.cfg.save_dir) / "val_metrics_curve.png")
+        plt.close()
+        # ----------------------------------------------------------------

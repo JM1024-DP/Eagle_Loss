@@ -3,7 +3,6 @@ from trainer import SRTrainer
 
 def main():
     cfg = parse_args()
-    print(cfg)
     trainer = SRTrainer(cfg)
     trainer.train()
 
