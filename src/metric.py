@@ -25,5 +25,6 @@ class Metrics:
             return None
         # piq.fsim expects [B,C,H,W], data_range
         with torch.no_grad():
-            val = piq.fsim(sr, hr, data_range=1.0) # returns mean over batch
+            with torch.amp.autocast('cuda', enabled=False):
+                val = piq.fsim(sr.float(), hr.float(), data_range=1.0) # returns mean over batch
         return float(val.item())

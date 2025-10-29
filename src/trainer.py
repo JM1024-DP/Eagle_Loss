@@ -29,17 +29,20 @@ class TrainConfig:
     scale: int = 4
     batch_size: int = 16
     num_workers: int = 4
-    epochs: int = 200
+    epochs: int = 100
     lr: float = 1e-4
     weight_decay: float = 1e-4
     eagle_weight: float = 0.1
-    y_only_eagle: bool = True
+    y_only_eagle: bool = False
+    eagle_patch_size: int = 8
+    eagle_cutoff: float = 0.5
+    eagle_cpu: bool = False
     n_resblocks: int = 16
     n_feats: int = 64
     res_scale: float = 0.1
     device: str = 'cuda' if torch.cuda.is_available() else 'cpu'
     seed: int = 42
-    patience: int = 20 # early stopping patience (epochs)
+    patience: int = 20  # early stopping patience (epochs)
     amp: bool = True
 
 class EarlyStopper:
@@ -78,13 +81,17 @@ class SRTrainer:
 
         # Losses
         if Eagle_Loss is None:
-            raise ImportError(f"Failed to import EagleLoss. Original error: {_EAGLE_IMPORT_ERR}\nMake sure the Eagle Loss package is installed (pip install -e .).")
-        self.eagle = Eagle_Loss().to(cfg.device)
+            raise ImportError(f"Failed to import Eagle_Loss. Original error: {_EAGLE_IMPORT_ERR} Make sure src / eagle_loss.py is importable.")
+        self.eagle = Eagle_Loss(
+            patch_size=self.cfg.eagle_patch_size,
+            cpu=self.cfg.eagle_cpu,
+            cutoff=self.cfg.eagle_cutoff,
+        ).to(cfg.device)
         self.l1 = nn.L1Loss().to(cfg.device)
 
         # Optim & AMP
         self.opt = torch.optim.AdamW(self.model.parameters(), lr=cfg.lr, weight_decay=cfg.weight_decay)
-        self.scaler = torch.cuda.amp.GradScaler(enabled=cfg.amp)
+        self.scaler = torch.amp.GradScaler('cuda', enabled=self.cfg.amp)
 
         # Early stopping
         self.early = EarlyStopper(patience=cfg.patience, mode='max')
@@ -129,14 +136,19 @@ class SRTrainer:
         for i, (lr, hr) in enumerate(self.train_loader):
             lr, hr = lr.to(self.cfg.device, non_blocking=True), hr.to(self.cfg.device, non_blocking=True)
             self.opt.zero_grad(set_to_none=True)
-            with torch.cuda.amp.autocast(enabled=self.cfg.amp):
+
+            # modle/L1 : AMP (FP16/BF16)
+            with torch.amp.autocast('cuda', enabled=self.cfg.amp):
                 sr = self.model(lr)
                 loss_l1 = self.l1(sr, hr)
+            # Eagleloss는 cuFFT FP16 → FP32
+            with torch.amp.autocast('cuda', enabled=False):
                 if self.cfg.y_only_eagle:
-                    loss_eagle = self.eagle(rgb_to_y(sr), rgb_to_y(hr))
+                    loss_eagle = self.eagle(rgb_to_y(sr.float()), rgb_to_y(hr.float()))
                 else:
-                    loss_eagle = self.eagle(sr, hr)
-                loss = loss_l1 + self.cfg.eagle_weight * loss_eagle
+                    loss_eagle = self.eagle(sr.float(), hr.float())
+            loss = loss_l1 + self.cfg.eagle_weight * loss_eagle
+
             self.scaler.scale(loss).backward()
             self.scaler.step(self.opt)
             self.scaler.update()
@@ -155,7 +167,7 @@ class SRTrainer:
         fsims: List[float] = []
         for lr, hr in self.val_loader:
             lr, hr = lr.to(self.cfg.device, non_blocking=True), hr.to(self.cfg.device, non_blocking=True)
-            with torch.cuda.amp.autocast(enabled=False):
+            with torch.amp.autocast('cuda', enabled=self.cfg.amp):
                 sr = self.model(lr)
             # Metrics on Y channel by convention for PSNR; FSIM computed on RGB unless you prefer Y
             psnrs.append(Metrics.psnr(rgb_to_y(sr), rgb_to_y(hr)))
@@ -174,7 +186,7 @@ class SRTrainer:
         return val_psnr, val_fsim
 
     def _save_checkpoint(self, epoch: int, best: bool = False, tag: str = 'last'):
-        # [FSIM][변경] 태그 기반 파일명 및 FSIM 베스트 저장
+        # [FSIM] 태그 기반 파일명 및 FSIM 베스트 저장
         label = tag if best else 'last'
         path = os.path.join(self.cfg.save_dir, f"ckpt_{label}.pth")
         torch.save({

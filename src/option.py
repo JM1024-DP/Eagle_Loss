@@ -16,6 +16,9 @@ def parse_args() -> TrainConfig:
     p.add_argument('--lr', type=float, default=1e-4)
     p.add_argument('--wd', type=float, default=1e-4)
     p.add_argument('--eagle_weight', type=float, default=0.1)
+    p.add_argument('--eagle_patch_size', type=int, default=8)
+    p.add_argument('--eagle_cutoff', type=float, default=0.5)
+    p.add_argument('--eagle_cpu', action='store_true')
     p.add_argument('--y_only_eagle', action='store_true')
     p.add_argument('--no_amp', action='store_true')
     p.add_argument('--patience', type=int, default=20)
@@ -39,6 +42,9 @@ def parse_args() -> TrainConfig:
         weight_decay=args.wd,
         eagle_weight=args.eagle_weight,
         y_only_eagle=args.y_only_eagle,
+        eagle_patch_size=args.eagle_patch_size,
+        eagle_cutoff=args.eagle_cutoff,
+        eagle_cpu=args.eagle_cpu,
         n_resblocks=args.n_resblocks,
         n_feats=args.n_feats,
         res_scale=args.res_scale,
