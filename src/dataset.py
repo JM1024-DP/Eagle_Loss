@@ -10,7 +10,6 @@ class PairedSRDataset(Dataset):
         self.lr_paths = sorted([os.path.join(lr_dir, f) for f in os.listdir(lr_dir) if f.lower().endswith((".png",".jpg",".jpeg",".bmp"))])
         self.hr_paths = sorted([os.path.join(hr_dir, f) for f in os.listdir(hr_dir) if f.lower().endswith((".png",".jpg",".jpeg",".bmp"))])
         assert len(self.lr_paths) == len(self.hr_paths) and len(self.lr_paths) > 0, "LR/HR count mismatch or empty dataset"
-
         # match by filename without extension if lists differ in order
         if any(os.path.splitext(os.path.basename(lr))[0] != os.path.splitext(os.path.basename(hr))[0] for lr, hr in zip(self.lr_paths, self.hr_paths)):
             # build a name->path map to realign

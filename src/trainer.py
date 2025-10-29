@@ -1,0 +1,188 @@
+import torch
+import torch.nn as nn
+import time
+import numpy as np
+import os
+
+from typing import Optional, Tuple, List
+from metric import Metrics
+from dataclasses import dataclass
+from torch.utils.data import DataLoader
+from utility import set_seed, ensure_dir, rgb_to_y
+from dataset import PairedSRDataset
+from model import EDSR
+
+try:
+    from loss.eagle_loss import Eagle_Loss # adjust if your package exposes a different path/class name
+except Exception as e:
+    EagleLoss = None
+    _EAGLE_IMPORT_ERR = e
+
+# ---------------------------- Trainer ----------------------------
+@dataclass
+class TrainConfig:
+    train_lr: str
+    train_hr: str
+    val_lr: str
+    val_hr: str
+    save_dir: str = 'runs/edsr_eagle'
+    scale: int = 4
+    batch_size: int = 16
+    num_workers: int = 4
+    epochs: int = 200
+    lr: float = 1e-4
+    weight_decay: float = 1e-4
+    eagle_weight: float = 0.1
+    y_only_eagle: bool = True
+    n_resblocks: int = 16
+    n_feats: int = 64
+    res_scale: float = 0.1
+    device: str = 'cuda' if torch.cuda.is_available() else 'cpu'
+    seed: int = 42
+    patience: int = 20 # early stopping patience (epochs)
+    amp: bool = True
+
+class EarlyStopper:
+    def __init__(self, patience: int = 10, mode: str = 'max'):
+        self.patience = patience
+        self.mode = mode
+        self.best = -float('inf') if mode == 'max' else float('inf')
+        self.bad_epochs = 0
+        self.should_stop = False
+
+    def step(self, val: float) -> bool:
+        improved = (val > self.best) if self.mode == 'max' else (val < self.best)
+        if improved:
+            self.best = val
+            self.bad_epochs = 0
+        else:
+            self.bad_epochs += 1
+            if self.bad_epochs >= self.patience:
+                self.should_stop = True
+        return self.should_stop
+
+class SRTrainer:
+    def __init__(self, cfg: TrainConfig):
+        set_seed(cfg.seed)
+        ensure_dir(cfg.save_dir)
+        self.cfg = cfg
+
+        # Data
+        train_set = PairedSRDataset(cfg.train_lr, cfg.train_hr, augment=True)
+        val_set = PairedSRDataset(cfg.val_lr, cfg.val_hr, augment=False)
+        self.train_loader = DataLoader(train_set, batch_size=cfg.batch_size, shuffle=True, num_workers=cfg.num_workers, pin_memory=True)
+        self.val_loader = DataLoader(val_set, batch_size=cfg.batch_size, shuffle=False, num_workers=cfg.num_workers, pin_memory=True)
+
+        # Model
+        self.model = EDSR(scale=cfg.scale, n_resblocks=cfg.n_resblocks, n_feats=cfg.n_feats, res_scale=cfg.res_scale).to(cfg.device)
+
+        # Losses
+        if Eagle_Loss is None:
+            raise ImportError(f"Failed to import EagleLoss. Original error: {_EAGLE_IMPORT_ERR}\nMake sure the Eagle Loss package is installed (pip install -e .).")
+        self.eagle = Eagle_Loss().to(cfg.device)
+        self.l1 = nn.L1Loss().to(cfg.device)
+
+        # Optim & AMP
+        self.opt = torch.optim.AdamW(self.model.parameters(), lr=cfg.lr, weight_decay=cfg.weight_decay)
+        self.scaler = torch.cuda.amp.GradScaler(enabled=cfg.amp)
+
+        # Early stopping
+        self.early = EarlyStopper(patience=cfg.patience, mode='max')
+
+        # Logging
+        self.best_psnr = -1.0
+        self.best_fsim = -1.0
+        self.start_time = time.time()
+
+    def train(self):
+        for epoch in range(1, self.cfg.epochs + 1):
+            train_loss = self._train_one_epoch(epoch)
+            val_psnr, val_fsim = self._validate(epoch)
+
+            # Best 갱신 로직: PSNR/FSIM 모두 추적
+            improved_psnr = val_psnr > self.best_psnr
+            improved_fsim = (val_fsim is not None) and (val_fsim > self.best_fsim)
+
+            if improved_psnr:
+                self.best_psnr = val_psnr
+                self._save_checkpoint(epoch, best=True, tag='best_psnr')  # [FSIM] 태그 추가
+
+            if improved_fsim:
+                self.best_fsim = val_fsim
+                self._save_checkpoint(epoch, best=True, tag='best_fsim')  # [FSIM] FSIM 최고치도 저장
+
+            # 어느 한쪽이라도 개선 시 통합 best 체크포인트도 갱신
+            if improved_psnr or improved_fsim:
+                self._save_checkpoint(epoch, best=True, tag='best')
+
+            # Early stopping on PSNR
+            if self.early.step(val_psnr):
+                print(
+                    f"[EarlyStopping] Stop at epoch {epoch}. Best PSNR: {self.best_psnr:.3f} dB | Best FSIM: {self.best_fsim:.4f if self.best_fsim>=0 else float('nan')}")
+                break
+        # Save final
+        self._save_checkpoint(epoch, best=False)
+
+    def _train_one_epoch(self, epoch: int) -> float:
+        self.model.train()
+        running = 0.0
+        for i, (lr, hr) in enumerate(self.train_loader):
+            lr, hr = lr.to(self.cfg.device, non_blocking=True), hr.to(self.cfg.device, non_blocking=True)
+            self.opt.zero_grad(set_to_none=True)
+            with torch.cuda.amp.autocast(enabled=self.cfg.amp):
+                sr = self.model(lr)
+                loss_l1 = self.l1(sr, hr)
+                if self.cfg.y_only_eagle:
+                    loss_eagle = self.eagle(rgb_to_y(sr), rgb_to_y(hr))
+                else:
+                    loss_eagle = self.eagle(sr, hr)
+                loss = loss_l1 + self.cfg.eagle_weight * loss_eagle
+            self.scaler.scale(loss).backward()
+            self.scaler.step(self.opt)
+            self.scaler.update()
+
+            running += loss.item()
+            if (i + 1) % 50 == 0:
+                print(f"Epoch {epoch} | Iter {i+1}/{len(self.train_loader)} | Loss {running/(i+1):.4f}")
+        avg = running / max(1, len(self.train_loader))
+        print(f"Epoch {epoch} Train Loss: {avg:.4f}")
+        return avg
+
+    @torch.no_grad()
+    def _validate(self, epoch: int) -> Tuple[float, Optional[float]]:
+        self.model.eval()
+        psnrs: List[float] = []
+        fsims: List[float] = []
+        for lr, hr in self.val_loader:
+            lr, hr = lr.to(self.cfg.device, non_blocking=True), hr.to(self.cfg.device, non_blocking=True)
+            with torch.cuda.amp.autocast(enabled=False):
+                sr = self.model(lr)
+            # Metrics on Y channel by convention for PSNR; FSIM computed on RGB unless you prefer Y
+            psnrs.append(Metrics.psnr(rgb_to_y(sr), rgb_to_y(hr)))
+            # [FSIM] FSIM 항상 시도 (piq 미설치 시 None 처리)
+            fs_val = Metrics.fsim(sr, hr)
+            if fs_val is not None:
+                fsims.append(fs_val)
+        val_psnr = float(np.mean(psnrs)) if psnrs else 0.0
+        val_fsim = float(np.mean(fsims)) if fsims else None
+        msg = f"Epoch {epoch} Val PSNR: {val_psnr:.3f} dB"
+        if val_fsim is not None:
+            msg += f" | FSIM: {val_fsim:.4f}"
+        else:
+            msg += " | FSIM: (install `piq` to enable)"
+        print(msg)
+        return val_psnr, val_fsim
+
+    def _save_checkpoint(self, epoch: int, best: bool = False, tag: str = 'last'):
+        # [FSIM][변경] 태그 기반 파일명 및 FSIM 베스트 저장
+        label = tag if best else 'last'
+        path = os.path.join(self.cfg.save_dir, f"ckpt_{label}.pth")
+        torch.save({
+            'epoch': epoch,
+            'model_state': self.model.state_dict(),
+            'opt_state': self.opt.state_dict(),
+            'best_psnr': self.best_psnr,
+            'best_fsim': self.best_fsim,
+            'cfg': self.cfg.__dict__,
+        }, path)
+        print(f"Saved checkpoint: {path}")
