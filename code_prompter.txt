@@ -1,0 +1,29 @@
+"""
+EDSR x4 Super-Resolution training pipeline with Eagle Loss (PyTorch, OO design)
+- Model: EDSR (PixelShuffle upsampling)
+- Augmentations: Horizontal/Vertical flip
+- Optimizer: AdamW with weight decay
+- Early stopping on val PSNR
+- Metrics: PSNR (built-in), FSIM (via piq if available)
+
+
+Folder structure (example):
+dataset/
+train/HR/*.png (224x224)
+/LR/*.png (56x56)
+val/HR/*.png
+/LR/*.png
+
+
+Usage (example):
+python EDSR_x4_with_EagleLoss_Trainer.py \
+--train_hr dataset/train/HR --train_lr dataset/train/LR \
+--val_hr dataset/val/HR --val_lr dataset/val/LR \
+--epochs 200 --batch_size 16 --lr 1e-4 --wd 1e-4 --scale 4 \
+--eagle_weight 0.1 --save_dir runs/edsr_eagle
+
+
+Note:
+- Requires the Eagle Loss repo installed: `pip install -e .` from the Eagle_Loss directory.
+- FSIM metric is computed using `piq` if installed: `pip install piq`.
+"""
