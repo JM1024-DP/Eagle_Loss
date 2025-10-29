@@ -184,7 +184,10 @@ class SRTrainer:
 
         val_psnr = float(np.mean(psnrs)) if psnrs else 0.0
         val_fsim = float(np.mean(fsims)) if fsims else None
-        print(f"Val PSNR: {val_psnr:.3f} | FSIM: {val_fsim}")
+        if val_fsim is not None:
+            print(f"Val PSNR: {val_psnr:.3f} | FSIM: {val_fsim:.4f}")
+        else:
+            print(f"Val PSNR: {val_psnr:.3f} | FSIM: None")
 
         improved_psnr = val_psnr > self.best_psnr
         improved_fsim = (val_fsim is not None) and (val_fsim > self.best_fsim)
@@ -193,14 +196,14 @@ class SRTrainer:
             save_path = os.path.join(self.cfg.save_dir, 'best_psnr_imgs')
             ensure_dir(save_path)
             for i, sr in enumerate(sr_list):
-                vutils.save_image(sr, os.path.join(save_path, f"epoch{epoch:03d}_img{i:03d}.png"))
+                vutils.save_image(sr, os.path.join(save_path, f"img{i:03d}.png"))
             print(f"[Saved SR] Best PSNR images -> {save_path}")
 
         if improved_fsim:
             save_path = os.path.join(self.cfg.save_dir, 'best_fsim_imgs')
             ensure_dir(save_path)
             for i, sr in enumerate(sr_list):
-                vutils.save_image(sr, os.path.join(save_path, f"epoch{epoch:03d}_img{i:03d}.png"))
+                vutils.save_image(sr, os.path.join(save_path, f"img{i:03d}.png"))
             print(f"[Saved SR] Best FSIM images -> {save_path}")
 
         return val_psnr, val_fsim
